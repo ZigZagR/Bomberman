@@ -3,6 +3,11 @@
 #include <chrono>
 #include <thread>
 #include <string>
+#include <sstream>
+#include <cstdlib>
+#include <ctime>
+#include <cctype>
+#include <type_traits>
 #include <windows.h>
 
 using namespace std;
@@ -74,6 +79,9 @@ struct Game
 	long long comecoRound; // ms em que o round atual comecou
 	long long gameClock;   // tempo acumulado em ms (sem contar pausas)
 	bool pausado;
+	bool abandonou;
+	bool teclaPAnterior;
+	bool teclaEscapeAnterior;
 	long long ultimoUpdate; // ultima marcacao no tempo real
 };
 
@@ -89,7 +97,7 @@ struct RegistroHistorico
 
 // --- Templates ---
 template <typename T>
-void cresceVetor(T *&vetor, int &cap);
+void cresceVetor(T *&vetor, int &cap, int qtd);
 template <typename T>
 void removeDoVetor(T *vetor, int &qtd, int index);
 template <typename T>
@@ -105,14 +113,15 @@ void atualizaRelogio(Game &g);
 void alternaPausa(Game &g);
 
 // --- Mapa ---
-int contaMapas();
+int *listaMapas(int &total);
 bool carregaMapa(int id, Mapa &m, string &erro);
 void liberaMapa(Mapa &m);
 
 // --- Historico ---
-void salvaHistorico(const Game &g);
-RegistroHistorico *carregaHistorico(int &total);
+bool salvaHistorico(const Game &g, string &erro);
+RegistroHistorico *carregaHistorico(int &total, int &invalidos, bool &arquivoExiste, string &erro);
 void exibeHistorico(RegistroHistorico *h, int total);
+bool interpretaRegistro(const string &linha, RegistroHistorico &registro);
 
 // --- Movimento e Colisao ---
 bool podeAndar(const Game &g, int idPlayer, int nl, int nc);
@@ -136,7 +145,7 @@ void desenhaHUD(const Game &g);
 void desenha(const Game &g);
 
 // --- Controle do Jogo / Rodada ---
-void iniciaRound(Game &g);
+bool iniciaRound(Game &g, string &erro);
 void finalizaRound(Game &g);
 bool verificaFimRound(const Game &g);
 void executaPartida(Game *g);
@@ -147,12 +156,15 @@ void menuJogar();
 void menuHistorico();
 void menuComoJogar();
 void menuSobre();
+bool leInteiro(const string &mensagem, int &valor);
+bool leNomeJogador(const string &mensagem, string &nome);
+void aguardaEnter();
 
 // ===================== ALLOC (TEMPLATES) ============
 
 // Dobra a capacidade do vetor quando estiver cheio (Bombas e Chamas)
 template <typename T>
-void cresceVetor(T *&vetor, int &cap)
+void cresceVetor(T *&vetor, int &cap, int qtd)
 {
 	int novaCap = 0;
 	if (cap == 0)
@@ -165,7 +177,7 @@ void cresceVetor(T *&vetor, int &cap)
 	}
 	T *novoVetor = new T[novaCap]; // cria novo
 
-	for (int i = 0; i < cap; i++) // copia
+	for (int i = 0; i < qtd; i++) // copia os elementos usados
 	{
 		novoVetor[i] = vetor[i];
 	}
@@ -233,19 +245,79 @@ void alternaPausa(Game &g)
 
 // ===================== MAPA =======================
 
-// Tenta abrir mapa(id).txt até n encontra mais
-int contaMapas()
+// Lista os IDs dos arquivos mapa_N.txt encontrados na pasta mapas
+int *listaMapas(int &total)
 {
-	int total = 0;
-	while (true)
+	total = 0;
+	int capacidade = 0;
+	int *ids = nullptr;
+
+	WIN32_FIND_DATAA arquivo;
+	HANDLE busca = FindFirstFileA("mapas\\mapa_*.txt", &arquivo);
+	if (busca == INVALID_HANDLE_VALUE)
 	{
-		string nome = "mapas/mapa_" + to_string(total + 1) + ".txt";
-		ifstream f(nome);
-		if (!f.is_open())
-			break; // aq para
-		total++;
+		return nullptr;
 	}
-	return total;
+
+	do
+	{
+		string nome = arquivo.cFileName;
+		const string prefixo = "mapa_";
+		const string sufixo = ".txt";
+
+		if (nome.size() <= prefixo.size() + sufixo.size() ||
+		    nome.compare(0, prefixo.size(), prefixo) != 0 ||
+		    nome.compare(nome.size() - sufixo.size(), sufixo.size(), sufixo) != 0)
+		{
+			continue;
+		}
+
+		string numero = nome.substr(prefixo.size(), nome.size() - prefixo.size() - sufixo.size());
+		istringstream entrada(numero);
+		int id;
+		char extra;
+		if (!(entrada >> id) || (entrada >> extra) || id < 1)
+		{
+			continue;
+		}
+
+		bool repetido = false;
+		for (int i = 0; i < total; i++)
+		{
+			if (ids[i] == id)
+			{
+				repetido = true;
+				break;
+			}
+		}
+
+		if (!repetido)
+		{
+			if (total >= capacidade)
+			{
+				cresceVetor(ids, capacidade, total);
+			}
+			ids[total] = id;
+			total++;
+		}
+	} while (FindNextFileA(busca, &arquivo));
+
+	FindClose(busca);
+
+	for (int i = 0; i < total; i++)
+	{
+		for (int j = i + 1; j < total; j++)
+		{
+			if (ids[j] < ids[i])
+			{
+				int temporario = ids[i];
+				ids[i] = ids[j];
+				ids[j] = temporario;
+			}
+		}
+	}
+
+	return ids;
 }
 
 char converteParaChar(char c)
@@ -280,15 +352,32 @@ char converteParaChar(int n)
 template <typename T>
 bool leCelulas(ifstream &f, Mapa &m, string &erro)
 {
-	// TODO: ler valores da arena e converter para char interno ('#', '+', '.', etc.)
 	int qtdP1 = 0, qtdP2 = 0;
 
 	for (int i = 0; i < m.l; i++)
 	{
+		string linha;
+		if (!getline(f, linha))
+		{
+			erro = "Faltam linhas de celulas";
+			liberaMatriz(m.grid, m.l);
+			m.grid = nullptr;
+			return false;
+		}
+
+		if (is_same<T, char>::value && static_cast<int>(linha.size()) != m.c)
+		{
+			erro = "Quantidade de celulas diferente da largura do mapa";
+			liberaMatriz(m.grid, m.l);
+			m.grid = nullptr;
+			return false;
+		}
+
+		istringstream valoresLinha(linha);
 		for (int j = 0; j < m.c; j++)
 		{
 			T valor;
-			if (!(f >> valor))
+			if (!(valoresLinha >> valor))
 			{
 				erro = "Faltam celulas";
 				liberaMatriz(m.grid, m.l);
@@ -323,11 +412,29 @@ bool leCelulas(ifstream &f, Mapa &m, string &erro)
 			}
 			m.grid[i][j] = c;
 		}
+
+		string extra;
+		if (valoresLinha >> extra)
+		{
+			erro = "Ha celulas extras na linha";
+			liberaMatriz(m.grid, m.l);
+			m.grid = nullptr;
+			return false;
+		}
 	}
 
 	if (qtdP1 != 1 || qtdP2 != 1)
 	{
 		erro = "Mapa deve ter exatamente um P1 e um P2";
+		liberaMatriz(m.grid, m.l);
+		m.grid = nullptr;
+		return false;
+	}
+
+	string extra;
+	if (f >> extra)
+	{
+		erro = "Ha dados extras apos as celulas do mapa";
 		liberaMatriz(m.grid, m.l);
 		m.grid = nullptr;
 		return false;
@@ -339,55 +446,91 @@ bool leCelulas(ifstream &f, Mapa &m, string &erro)
 // Abre mapa{id}.txt, aloca memoria e valida dimensoes e jogadores
 bool carregaMapa(int id, Mapa &m, string &erro)
 {
-	ifstream f("mapas/mapa_" + to_string(id) + ".txt");
+	string caminho = "mapas/mapa_" + to_string(id) + ".txt";
+	ifstream f(caminho);
 	if (!f.is_open())
 	{
 		erro = "Arquivo nao encontrado";
-		liberaMatriz(m.grid, m.l);
-		m.grid = nullptr;
 		return false;
 	}
 
+	Mapa novo{};
 	char formato;
-	f >> m.l >> m.c >> formato;
-
-	string come;
-	getline(f, come); // resto da linha
-	getline(f, m.titulo);
-
-	if (!(m.l >= 5 && m.c >= 5))
+	if (!(f >> novo.l >> novo.c >> formato))
 	{
-		erro = "tamanho invalido";
-		liberaMatriz(m.grid, m.l);
-		m.grid = nullptr;
+		erro = "Cabecalho ausente ou invalido";
+		return false;
+	}
+
+	string restoCabecalho;
+	getline(f, restoCabecalho);
+	if (restoCabecalho.find_first_not_of(" \t\r") != string::npos)
+	{
+		erro = "Cabecalho contem dados extras";
+		return false;
+	}
+
+	if (!getline(f, novo.titulo) || novo.titulo.empty())
+	{
+		erro = "Titulo ausente";
+		return false;
+	}
+
+	if (!(novo.l >= 5 && novo.c >= 5))
+	{
+		erro = "Tamanho invalido";
 		return false;
 	}
 
 	if (!(formato == 'C' || formato == 'c' || formato == 'N' || formato == 'n'))
 	{
-		erro = "formato invalido";
-		liberaMatriz(m.grid, m.l);
-		m.grid = nullptr;
+		erro = "Formato invalido";
 		return false;
 	}
 
-	m.grid = criaMatriz(m.l, m.c);
+	novo.grid = criaMatriz(novo.l, novo.c);
 
+	bool carregado = false;
 	if (formato == 'C' || formato == 'c')
 	{
-		return leCelulas<char>(f, m, erro);
-	}
-	else if (formato == 'N' || formato == 'n')
-	{
-		return leCelulas<int>(f, m, erro);
+		carregado = leCelulas<char>(f, novo, erro);
 	}
 	else
 	{
-		erro = "Formato desconhecido";
-		liberaMapa(m);
+		carregado = leCelulas<int>(f, novo, erro);
+	}
+
+	if (!carregado)
+	{
 		return false;
 	}
 
+	int dL[4] = {-1, 1, 0, 0};
+	int dC[4] = {0, 0, -1, 1};
+	for (int p = 0; p < 2; p++)
+	{
+		int celulasLivres = 1;
+		for (int i = 0; i < 4; i++)
+		{
+			int nl = novo.linhaInicial[p] + dL[i];
+			int nc = novo.colunaInicial[p] + dC[i];
+			if (nl >= 0 && nl < novo.l && nc >= 0 && nc < novo.c &&
+			    novo.grid[nl][nc] == VAZIO)
+			{
+				celulasLivres++;
+			}
+		}
+
+		if (celulasLivres < 3)
+		{
+			erro = "Jogador precisa de pelo menos tres celulas livres proximas";
+			liberaMapa(novo);
+			return false;
+		}
+	}
+
+	liberaMapa(m);
+	m = novo;
 	return true;
 }
 
@@ -400,24 +543,192 @@ void liberaMapa(Mapa &m)
 
 // ===================== HISTORICO =======================
 
-// Salva linha no formato: nome1,nome2,mapa,vitorias1,vitorias2,segundos
-void salvaHistorico(const Game &g)
+bool interpretaRegistro(const string &linha, RegistroHistorico &registro)
 {
-	// TODO: gravar dados ao final de historico.csv
+	string campos[6];
+	istringstream entrada(linha);
+
+	for (int i = 0; i < 5; i++)
+	{
+		if (!getline(entrada, campos[i], ','))
+		{
+			return false;
+		}
+	}
+	if (!getline(entrada, campos[5]))
+	{
+		return false;
+	}
+
+	for (int i = 0; i < 2; i++)
+	{
+		if (campos[i].empty() || campos[i].size() > 10)
+		{
+			return false;
+		}
+		for (size_t j = 0; j < campos[i].size(); j++)
+		{
+			if (isspace(static_cast<unsigned char>(campos[i][j])))
+			{
+				return false;
+			}
+		}
+	}
+
+	int valores[4];
+	for (int i = 0; i < 4; i++)
+	{
+		istringstream numero(campos[i + 2]);
+		char extra;
+		if (!(numero >> valores[i]) || (numero >> extra))
+		{
+			return false;
+		}
+	}
+
+	if (valores[0] < 1 || valores[1] < 0 || valores[1] > 3 ||
+	    valores[2] < 0 || valores[2] > 3 || valores[3] < 0)
+	{
+		return false;
+	}
+
+	registro.nome1 = campos[0];
+	registro.nome2 = campos[1];
+	registro.mapaId = valores[0];
+	registro.vitorias1 = valores[1];
+	registro.vitorias2 = valores[2];
+	registro.segundos = valores[3];
+	return true;
 }
 
-// Conta linhas, aloca vetor exato e preenche os registros
-RegistroHistorico *carregaHistorico(int &total)
+// Salva linha no formato: nome1,nome2,mapa,vitorias1,vitorias2,segundos
+bool salvaHistorico(const Game &g, string &erro)
+{
+	if (g.p[0].nome.empty() || g.p[1].nome.empty() ||
+	    g.p[0].nome.size() > 10 || g.p[1].nome.size() > 10 ||
+	    g.p[0].nome.find(',') != string::npos || g.p[1].nome.find(',') != string::npos)
+	{
+		erro = "Nome invalido para o formato CSV";
+		return false;
+	}
+
+	ofstream f("historico.csv", ios::app);
+	if (!f.is_open())
+	{
+		erro = "Nao foi possivel abrir historico.csv para escrita";
+		return false;
+	}
+
+	f << g.p[0].nome << "," << g.p[1].nome << "," << g.mapaId << ","
+	  << g.p[0].vitorias << "," << g.p[1].vitorias << "," << g.gameClock / 1000 << "\n";
+
+	if (!f.good())
+	{
+		erro = "Falha ao gravar historico.csv";
+		return false;
+	}
+
+	return true;
+}
+
+// Conta registros validos, aloca o vetor exato e o preenche
+RegistroHistorico *carregaHistorico(int &total, int &invalidos, bool &arquivoExiste, string &erro)
 {
 	total = 0;
-	// TODO: ler arquivo historico.csv se existir
-	return nullptr;
+	invalidos = 0;
+	arquivoExiste = false;
+	erro.clear();
+
+	ifstream f("historico.csv");
+	if (!f.is_open())
+	{
+		return nullptr;
+	}
+	arquivoExiste = true;
+
+	string linha;
+	RegistroHistorico registro;
+	while (getline(f, linha))
+	{
+		if (interpretaRegistro(linha, registro))
+		{
+			total++;
+		}
+		else
+		{
+			invalidos++;
+		}
+	}
+
+	if (f.bad())
+	{
+		erro = "Falha ao ler historico.csv";
+		total = 0;
+		return nullptr;
+	}
+
+	if (total == 0)
+	{
+		return nullptr;
+	}
+
+	RegistroHistorico *historico = new RegistroHistorico[total];
+	f.close();
+	f.open("historico.csv");
+	if (!f.is_open())
+	{
+		delete[] historico;
+		erro = "Nao foi possivel reabrir historico.csv";
+		total = 0;
+		return nullptr;
+	}
+
+	int indice = 0;
+	while (getline(f, linha))
+	{
+		if (interpretaRegistro(linha, registro))
+		{
+			if (indice >= total)
+			{
+				delete[] historico;
+				erro = "historico.csv mudou durante a leitura";
+				total = 0;
+				return nullptr;
+			}
+			historico[indice] = registro;
+			indice++;
+		}
+	}
+
+	if (f.bad() || indice != total)
+	{
+		delete[] historico;
+		erro = "Falha ao carregar os registros de historico.csv";
+		total = 0;
+		return nullptr;
+	}
+
+	return historico;
 }
 
 // Mostra o total de partidas e as 10 mais recentes
 void exibeHistorico(RegistroHistorico *h, int total)
 {
-	// TODO: imprimir tabela de partidas
+	cout << "Partidas registradas: " << total << endl;
+	if (total == 0)
+	{
+		cout << "Ainda nao ha partidas no historico." << endl;
+		return;
+	}
+
+	cout << "Jogador 1 | Jogador 2 | Mapa | Vitorias | Segundos" << endl;
+	int inicio = total > 10 ? total - 10 : 0;
+	for (int i = inicio; i < total; i++)
+	{
+		cout << h[i].nome1 << " | " << h[i].nome2 << " | " << h[i].mapaId << " | "
+		     << h[i].vitorias1 << "-" << h[i].vitorias2 << " | "
+		     << h[i].segundos << endl;
+	}
 }
 
 // ===================== MOVIMENTO ====================
@@ -455,7 +766,9 @@ bool podeAndar(const Game &g, int idPlayer, int nl, int nc)
 // Movo player, verifica delay 150ms e colisão
 void movePlayer(Game &g, int idPlayer, int dl, int dc)
 {
-	// TODO: checar g.gameClock >= p[idPlayer].proximoPassoEm e chamar podeAndar
+	if (!g.p[idPlayer].vivo)
+		return;
+
 	int nl = g.p[idPlayer].l + dl;
 	int nc = g.p[idPlayer].c + dc;
 	if (g.gameClock >= g.p[idPlayer].proximoPassoEm && podeAndar(g, idPlayer, nl, nc))
@@ -483,12 +796,25 @@ int contaBombas(const Game &g, int idPlayer)
 // Planta bomba se o jogador tiver menos de 3 ativas e celula vazia
 void colocaBomba(Game &g, int idPlayer)
 {
+	if (!g.p[idPlayer].vivo)
+		return;
+
 	char celula = g.mapa.grid[g.p[idPlayer].l][g.p[idPlayer].c];
-	if (contaBombas(g, idPlayer) < 3 && celula == VAZIO)
+	bool bombaNaCelula = false;
+	for (int i = 0; i < g.bombasAtivas; i++)
+	{
+		if (g.bombas[i].l == g.p[idPlayer].l && g.bombas[i].c == g.p[idPlayer].c)
+		{
+			bombaNaCelula = true;
+			break;
+		}
+	}
+
+	if (contaBombas(g, idPlayer) < MAX_BOMBAS && celula == VAZIO && !bombaNaCelula)
 	{
 		if (g.bombasAtivas >= g.bombaCap)
 		{
-			cresceVetor(g.bombas, g.bombaCap);
+			cresceVetor(g.bombas, g.bombaCap, g.bombasAtivas);
 		}
 		g.bombas[g.bombasAtivas].l = g.p[idPlayer].l;
 		g.bombas[g.bombasAtivas].c = g.p[idPlayer].c;
@@ -497,16 +823,14 @@ void colocaBomba(Game &g, int idPlayer)
 		g.bombas[g.bombasAtivas].colocadaEm = g.gameClock;
 		g.bombasAtivas++;
 	}
-	// TODO: cresceVetor se necessario e registra bomba
 }
 
 // Adiciona uma chama ao vetor dinamico de chamas
 void adicionaChama(Game &g, int l, int c)
 {
-	// TODO: cresceVetor se necessario e insere no vetor
 	if (g.chamasAtivas >= g.chamaCap)
 	{
-		cresceVetor(g.chamas, g.chamaCap);
+		cresceVetor(g.chamas, g.chamaCap, g.chamasAtivas);
 	}
 	g.chamas[g.chamasAtivas].l = l;
 	g.chamas[g.chamasAtivas].c = c;
@@ -517,9 +841,9 @@ void adicionaChama(Game &g, int l, int c)
 // Explode bomba em cruz, quebra blocos, cria chamas e gera reacao em cadeia
 void explodeBomba(Game &g, int indexBomba)
 {
-	// TODO: propagar chamas nas 4 direcoes e remover bomba com removeDoVetor
-	int l = g.bombas[indexBomba].l;
-	int c = g.bombas[indexBomba].c;
+	Bomba bomba = g.bombas[indexBomba];
+	int l = bomba.l;
+	int c = bomba.c;
 	removeDoVetor(g.bombas, g.bombasAtivas, indexBomba);
 
 	// chama do centro
@@ -530,7 +854,7 @@ void explodeBomba(Game &g, int indexBomba)
 
 	for (int i = 0; i < 4; i++)
 	{
-		for (int r = 1; r <= ALCANCE_PADRAO; r++)
+		for (int r = 1; r <= bomba.range; r++)
 		{
 			int nl = l + (dL[i] * r);
 			int nc = c + (dC[i] * r);
@@ -574,7 +898,6 @@ void explodeBomba(Game &g, int indexBomba)
 // KABOOM
 void atualizaBombas(Game &g)
 {
-	// TODO: verificar pavios vencidos
 	for (int i = 0; i < g.bombasAtivas; i++)
 	{
 		if (g.gameClock - g.bombas[i].colocadaEm >= KABOOM_MS)
@@ -588,7 +911,6 @@ void atualizaBombas(Game &g)
 // Remove chamas que passaram de FOGO_MS
 void atualizaChamas(Game &g)
 {
-	// TODO: verificar chamas expiradas
 	for (int i = 0; i < g.chamasAtivas; i++)
 	{
 		if (g.gameClock - g.chamas[i].colocadaEm >= FOGO_MS)
@@ -619,72 +941,83 @@ void verificaDanoFogo(Game &g)
 // Le as teclas simultaneamente via GetAsyncKeyState (sem getch)
 void leTeclas(Game &g)
 {
+	bool teclaP = (GetAsyncKeyState('P') & 0x8000) != 0;
+	if (teclaP && !g.teclaPAnterior)
+	{
+		alternaPausa(g);
+	}
+	g.teclaPAnterior = teclaP;
+
+	bool teclaEsc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+	if (teclaEsc && !g.teclaEscapeAnterior)
+	{
+		bool pausadoAntes = g.pausado;
+		g.pausado = true;
+
+		string resposta;
+		cout << "\nDeseja abandonar a partida? (S/N): " << flush;
+		while (getline(cin, resposta) && resposta != "S" && resposta != "s" &&
+		       resposta != "N" && resposta != "n")
+		{
+			cout << "Digite S para sim ou N para nao: ";
+		}
+
+		if (resposta == "S" || resposta == "s")
+		{
+			g.abandonou = true;
+		}
+		g.pausado = pausadoAntes;
+		g.ultimoUpdate = agoraMs();
+	}
+	g.teclaEscapeAnterior = teclaEsc;
+
+	if (g.pausado || g.abandonou)
+	{
+		return;
+	}
+
 	// P1: W, A, S, D, F (bomba)
-	// P2: Setinhas, Enter (bomba)
-	// P: Pausa / Despausa
-	// ESC: Sair
-
-	static bool teclaP_EstavaPressionada = false; // GAMBIARRA INSANA.
-
-	// p1
 	if (GetAsyncKeyState('W') & 0x8000)
 	{
-		movePlayer(g, 0, -1, 0); // Move para cima
+		movePlayer(g, 0, -1, 0);
 	}
 	else if (GetAsyncKeyState('A') & 0x8000)
 	{
-		movePlayer(g, 0, 0, -1); // Move para a esquerda
+		movePlayer(g, 0, 0, -1);
 	}
 	else if (GetAsyncKeyState('S') & 0x8000)
 	{
-		movePlayer(g, 0, 1, 0); // Move para baixo
+		movePlayer(g, 0, 1, 0);
 	}
 	else if (GetAsyncKeyState('D') & 0x8000)
 	{
-		movePlayer(g, 0, 0, 1); // Move para a direita
+		movePlayer(g, 0, 0, 1);
 	}
 	else if (GetAsyncKeyState('F') & 0x8000)
 	{
 		colocaBomba(g, 0);
 	}
 
-	// p2
+	// P2: setas e Enter (bomba)
 	if (GetAsyncKeyState(VK_UP) & 0x8000)
 	{
-		movePlayer(g, 1, -1, 0); // Move para cima
+		movePlayer(g, 1, -1, 0);
 	}
 	else if (GetAsyncKeyState(VK_DOWN) & 0x8000)
 	{
-		movePlayer(g, 1, 1, 0); // Move para baixo
+		movePlayer(g, 1, 1, 0);
 	}
 	else if (GetAsyncKeyState(VK_LEFT) & 0x8000)
 	{
-		movePlayer(g, 1, 0, -1); // Move para a esquerda
+		movePlayer(g, 1, 0, -1);
 	}
 	else if (GetAsyncKeyState(VK_RIGHT) & 0x8000)
 	{
-		movePlayer(g, 1, 0, 1); // Move para a direita
+		movePlayer(g, 1, 0, 1);
 	}
 	else if (GetAsyncKeyState(VK_RETURN) & 0x8000)
 	{
 		colocaBomba(g, 1);
-	}
-
-	// Pausa e Sair
-	if ((GetAsyncKeyState('P') & 0x8000) && !teclaP_EstavaPressionada)
-	{
-		alternaPausa(g);
-		teclaP_EstavaPressionada = true;
-	}
-	else
-	{
-		teclaP_EstavaPressionada = false;
-	}
-
-	if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
-	{
-		g.p[0].vivo = false;
-		g.p[1].vivo = false;
 	}
 }
 
@@ -727,6 +1060,10 @@ void desenhaHUD(const Game &g)
 	     << " | Bombas: " << bombasP1 << "/" << MAX_BOMBAS << endl;
 	cout << "  [P2] " << g.p[1].nome << " - Vitorias: " << g.p[1].vitorias
 	     << " | Bombas: " << bombasP2 << "/" << MAX_BOMBAS << endl;
+	if (g.pausado)
+	{
+		cout << "  PAUSADO - pressione P para continuar" << endl;
+	}
 	cout << "======================================================" << endl;
 }
 
@@ -788,22 +1125,57 @@ void desenha(const Game &g)
 // ===================== CONTROLE DO JOGO =============
 
 // Prepara o round restaurando o mapa original e posicoes
-void iniciaRound(Game &g)
+bool iniciaRound(Game &g, string &erro)
 {
-	// TODO: recarregar mapa, reposicionar players, zerar bombas/chamas
+	finalizaRound(g);
+	liberaMapa(g.mapa);
+
+	if (!carregaMapa(g.mapaId, g.mapa, erro))
+	{
+		return false;
+	}
+
+	for (int i = 0; i < 2; i++)
+	{
+		g.p[i].l = g.mapa.linhaInicial[i];
+		g.p[i].c = g.mapa.colunaInicial[i];
+		g.p[i].vivo = true;
+		g.p[i].proximoPassoEm = g.gameClock;
+	}
+
+	g.comecoRound = g.gameClock;
+	g.pausado = false;
+	g.abandonou = false;
+	g.teclaPAnterior = false;
+	g.teclaEscapeAnterior = false;
+	g.ultimoUpdate = agoraMs();
+
+	return true;
 }
 
 // Libera memoria dinamica de bombas e chamas ao fim do round
 void finalizaRound(Game &g)
 {
-	// TODO: desalocar vetores de bombas e chamas
+	delete[] g.bombas;
+	g.bombas = nullptr;
+	g.bombasAtivas = 0;
+	g.bombaCap = 0;
+
+	delete[] g.chamas;
+	g.chamas = nullptr;
+	g.chamasAtivas = 0;
+	g.chamaCap = 0;
 }
 
 // Condicao de parada: <= 1 jogador vivo ou tempo de 2 min esgotado
 bool verificaFimRound(const Game &g)
 {
-	// TODO: checar vidas e cronometro do round
-	return false;
+	if (g.abandonou || !g.p[0].vivo || !g.p[1].vivo)
+	{
+		return true;
+	}
+
+	return g.gameClock - g.comecoRound >= ROUND_MS;
 }
 
 // Laco principal da partida: recebe Game por ponteiro (requisito do PDF com ->)
@@ -817,6 +1189,10 @@ void executaPartida(Game *g)
 
 		atualizaRelogio(*g);
 		leTeclas(*g);
+		if (g->abandonou)
+		{
+			break;
+		}
 
 		if (!g->pausado)
 		{
@@ -844,94 +1220,355 @@ void executaPartida(Game *g)
 
 int exibeMenu()
 {
-	// TODO: desenhar menu e ler opcao escolhida
-	return 5;
+	const string RESET = "\033[0m";
+	const string AMARELO = "\033[1;33m";
+	const string CIANO = "\033[1;36m";
+	const string VERDE = "\033[1;32m";
+	const string VERMELHO = "\033[1;31m";
+	const string CINZA = "\033[90m";
+
+	while (true)
+	{
+		cout << CIANO;
+		cout << "\n╔══════════════════════════════════════════╗\n";
+		cout << "║                                          ║\n";
+		cout << "║" << AMARELO << "   ____  ____  __  __ ____  _____ ____    " << CIANO << " ║\n";
+		cout << "║" << AMARELO << "  | __ )/ __ \\|  \\/  | __ )| ____|  _ \\   " << CIANO << " ║\n";
+		cout << "║" << AMARELO << "  |  _ \\ |  | | |\\/| |  _ \\|  _| | |_) |  " << CIANO << " ║\n";
+		cout << "║" << AMARELO << "  | |_) | |__| | |  | | |_) | |___|  _ <   " << CIANO << " ║\n";
+		cout << "║" << AMARELO << "  |____/ \\____/|_|  |_|____/|_____|_| \\_\\  " << CIANO << " ║\n";
+		cout << "║" << VERMELHO << "              B O M B E R M A N           " << CIANO << " ║\n";
+		cout << "║                                          ║\n";
+		cout << "╠══════════════════════════════════════════╣\n";
+		cout << "║                                          ║\n";
+		cout << "║   " << VERDE << "[1]" << RESET << "  Jogar" << CIANO << "                            ║\n";
+		cout << "║   " << VERDE << "[2]" << RESET << "  Historico" << CIANO << "                        ║\n";
+		cout << "║   " << VERDE << "[3]" << RESET << "  Como jogar" << CIANO << "                       ║\n";
+		cout << "║   " << VERDE << "[4]" << RESET << "  Sobre" << CIANO << "                            ║\n";
+		cout << "║   " << VERMELHO << "[5]" << RESET << "  Fim" << CIANO << "                              ║\n";
+		cout << "║                                          ║\n";
+		cout << "╚══════════════════════════════════════════╝\n";
+		cout << RESET;
+
+		int opcao;
+		if (!leInteiro(CINZA + "  Escolha uma opcao: " + RESET, opcao))
+		{
+			return 5;
+		}
+		if (opcao >= 1 && opcao <= 5)
+		{
+			return opcao;
+		}
+		cout << VERMELHO << "Opcao invalida." << RESET << endl;
+	}
 }
 
 void menuJogar()
 {
-	// TODO: selecao de mapas, nomes dos jogadores e loop das rodadas
+	int totalMapas = 0;
+	int *mapas = listaMapas(totalMapas);
+	if (totalMapas == 0)
+	{
+		cout << "Nenhum arquivo mapa_N.txt foi encontrado na pasta mapas." << endl;
+		delete[] mapas;
+		aguardaEnter();
+		return;
+	}
+
+	int *mapasValidos = nullptr;
+	int qtdValidos = 0;
+	int capacidadeValidos = 0;
+	Mapa candidato{};
+
+	cout << "\nMapas disponiveis:" << endl;
+	for (int i = 0; i < totalMapas; i++)
+	{
+		string erro;
+		if (carregaMapa(mapas[i], candidato, erro))
+		{
+			cout << mapas[i] << ". " << candidato.titulo << endl;
+			if (qtdValidos >= capacidadeValidos)
+			{
+				cresceVetor(mapasValidos, capacidadeValidos, qtdValidos);
+			}
+			mapasValidos[qtdValidos] = mapas[i];
+			qtdValidos++;
+		}
+		else
+		{
+			cout << mapas[i] << ". Indisponivel: " << erro << endl;
+		}
+	}
+	liberaMapa(candidato);
+	delete[] mapas;
+
+	if (qtdValidos == 0)
+	{
+		cout << "Nao ha mapas validos para jogar." << endl;
+		delete[] mapasValidos;
+		aguardaEnter();
+		return;
+	}
+
+	int mapaEscolhido = 0;
+	while (true)
+	{
+		if (!leInteiro("Escolha o ID do mapa (0 para aleatorio): ", mapaEscolhido))
+		{
+			delete[] mapasValidos;
+			return;
+		}
+		if (mapaEscolhido == 0)
+		{
+			mapaEscolhido = mapasValidos[rand() % qtdValidos];
+			break;
+		}
+
+		bool encontrado = false;
+		for (int i = 0; i < qtdValidos; i++)
+		{
+			if (mapasValidos[i] == mapaEscolhido)
+			{
+				encontrado = true;
+				break;
+			}
+		}
+		if (encontrado)
+		{
+			break;
+		}
+		cout << "Escolha um ID listado como disponivel." << endl;
+	}
+	delete[] mapasValidos;
+
+	Game g{};
+	g.mapaId = mapaEscolhido;
+	g.p[0].vitorias = 0;
+	g.p[1].vitorias = 0;
+
+	if (!leNomeJogador("Nome do jogador 1 (1 a 10 caracteres, sem espacos): ", g.p[0].nome) ||
+	    !leNomeJogador("Nome do jogador 2 (1 a 10 caracteres, sem espacos): ", g.p[1].nome))
+	{
+		return;
+	}
+
+	bool partidaConcluida = true;
+	bool abandonada = false;
+	for (int rodada = 1; rodada <= 3 && g.p[0].vitorias < 2 && g.p[1].vitorias < 2; rodada++)
+	{
+		g.round = rodada;
+		string erro;
+		if (!iniciaRound(g, erro))
+		{
+			cout << "Nao foi possivel iniciar a rodada: " << erro << endl;
+			partidaConcluida = false;
+			break;
+		}
+
+		executaPartida(&g);
+		if (g.abandonou)
+		{
+			abandonada = true;
+			partidaConcluida = false;
+			cout << "Partida abandonada." << endl;
+			break;
+		}
+
+		if (g.p[0].vivo && !g.p[1].vivo)
+		{
+			g.p[0].vitorias++;
+			cout << g.p[0].nome << " venceu a rodada." << endl;
+		}
+		else if (g.p[1].vivo && !g.p[0].vivo)
+		{
+			g.p[1].vitorias++;
+			cout << g.p[1].nome << " venceu a rodada." << endl;
+		}
+		else
+		{
+			cout << "Rodada empatada; ninguem pontua." << endl;
+		}
+	}
+
+	if (partidaConcluida)
+	{
+		if (g.p[0].vitorias > g.p[1].vitorias)
+		{
+			cout << g.p[0].nome << " venceu a partida!" << endl;
+		}
+		else if (g.p[1].vitorias > g.p[0].vitorias)
+		{
+			cout << g.p[1].nome << " venceu a partida!" << endl;
+		}
+		else
+		{
+			cout << "A partida terminou empatada." << endl;
+		}
+
+		string erro;
+		if (!salvaHistorico(g, erro))
+		{
+			cout << "Nao foi possivel salvar o historico: " << erro << endl;
+		}
+	}
+
+	finalizaRound(g);
+	liberaMapa(g.mapa);
+	if (!abandonada)
+	{
+		aguardaEnter();
+	}
 }
 
 void menuHistorico()
 {
-	// TODO: carregar historico, exibir e liberar vetor
+	int total = 0;
+	int invalidos = 0;
+	bool arquivoExiste = false;
+	string erro;
+	RegistroHistorico *historico = carregaHistorico(total, invalidos, arquivoExiste, erro);
+
+	if (!erro.empty())
+	{
+		cout << "Erro ao carregar o historico: " << erro << endl;
+	}
+	else if (!arquivoExiste)
+	{
+		cout << "Ainda nao existe historico de partidas." << endl;
+	}
+	else
+	{
+		exibeHistorico(historico, total);
+		if (invalidos > 0)
+		{
+			cout << invalidos << " registro(s) invalido(s) foram ignorados." << endl;
+		}
+	}
+
+	delete[] historico;
+	aguardaEnter();
 }
 
 void menuComoJogar()
 {
-	// TODO: imprimir instrucoes e comandos
+	cout << "\nComo jogar" << endl;
+	cout << "Dois jogadores disputam a arena usando bombas para atingir o adversario." << endl;
+	cout << "Jogador 1: W, A, S, D para mover e F para colocar bomba." << endl;
+	cout << "Jogador 2: setas para mover e Enter para colocar bomba." << endl;
+	cout << "P pausa ou continua a partida. ESC permite confirmar o abandono." << endl;
+	cout << "Vence a partida quem ganhar duas rodadas." << endl;
+	aguardaEnter();
 }
 
 void menuSobre()
 {
-	// TODO: nomes do trio, disciplina, professor e ano
+	cout << "\nBomberman - Duelo em tempo real" << endl;
+	cout << "Universidade do Vale do Itajai" << endl;
+	cout << "Curso de Ciencia da Computacao" << endl;
+	cout << "Algoritmos e Programacao II (22817)" << endl;
+	cout << "Equipe: trio responsavel pelo projeto (nomes a informar)." << endl;
+	cout << "Professor: nome a informar." << endl;
+	cout << "Novembro/2026" << endl;
+	aguardaEnter();
+}
+
+bool leInteiro(const string &mensagem, int &valor)
+{
+	while (true)
+	{
+		cout << mensagem;
+		string linha;
+		if (!getline(cin, linha))
+		{
+			return false;
+		}
+
+		istringstream entrada(linha);
+		char extra;
+		if ((entrada >> valor) && !(entrada >> extra))
+		{
+			return true;
+		}
+		cout << "Digite um numero inteiro valido." << endl;
+	}
+}
+
+bool leNomeJogador(const string &mensagem, string &nome)
+{
+	while (true)
+	{
+		cout << mensagem;
+		if (!getline(cin, nome))
+		{
+			return false;
+		}
+
+		bool valido = !nome.empty() && nome.size() <= 10;
+		for (size_t i = 0; i < nome.size(); i++)
+		{
+			if (nome[i] == ',' || isspace(static_cast<unsigned char>(nome[i])))
+			{
+				valido = false;
+				break;
+			}
+		}
+		if (valido)
+		{
+			return true;
+		}
+		cout << "O nome deve ter de 1 a 10 caracteres, sem espacos ou virgulas." << endl;
+	}
+}
+
+void aguardaEnter()
+{
+	cout << "\nPressione Enter para continuar...";
+	string linha;
+	getline(cin, linha);
 }
 
 // ===================== MAIN ========================
 
 int main()
 {
-	// Oculta o cursor piscante do terminal
+	SetConsoleOutputCP(CP_UTF8);
 	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+	DWORD consoleMode;
+	if (GetConsoleMode(out, &consoleMode))
+	{
+		SetConsoleMode(out, consoleMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+	}
+
+	// Oculta o cursor piscante do terminal
 	CONSOLE_CURSOR_INFO cursor;
 	GetConsoleCursorInfo(out, &cursor);
 	cursor.bVisible = FALSE;
 	SetConsoleCursorInfo(out, &cursor);
 
-	/*
-	int opcao = 0;
+	srand(static_cast<unsigned int>(time(nullptr)));
+	int opcao;
 	do
 	{
-	    opcao = exibeMenu();
-	    switch (opcao)
-	    {
-	    case 1:
-		menuJogar();
-		break;
-	    case 2:
-		menuHistorico();
-		break;
-	    case 3:
-		menuComoJogar();
-		break;
-	    case 4:
-		menuSobre();
-		break;
-	    case 5:
-		cout << "\nSaindo do Bomberman...\n";
-		break;
-	    default:
-		cout << "\nOpcao invalida!\n";
-		break;
-	    }
-	} while (opcao != 5);*/
-
-	system("cls");
-	Game g;
-	string erro;
-	if (!carregaMapa(1, g.mapa, erro))
-	{
-		cout << "Erro ao carregar mapa: " << erro << endl;
-		return 1;
-	}
-	// Inicializa valores de teste da partida
-	g.round = 1;
-	g.comecoRound = 0;
-	g.gameClock = 0;
-	g.pausado = false;
-	g.bombas = nullptr;
-	g.bombasAtivas = 0;
-	g.bombaCap = 0;
-	g.chamas = nullptr;
-	g.chamasAtivas = 0;
-	g.chamaCap = 0;
-	// Jogadores posicionados nas coordenadas lidas do arquivo
-	g.p[0] = {"Ana", g.mapa.linhaInicial[0], g.mapa.colunaInicial[0], true, 0, 0};
-	g.p[1] = {"Bruno", g.mapa.linhaInicial[1], g.mapa.colunaInicial[1], true, 0, 0};
-	// --- TESTE 1: Desenho estático simples ---
-	executaPartida(&g);
-	liberaMapa(g.mapa);
+		opcao = exibeMenu();
+		switch (opcao)
+		{
+		case 1:
+			menuJogar();
+			break;
+		case 2:
+			menuHistorico();
+			break;
+		case 3:
+			menuComoJogar();
+			break;
+		case 4:
+			menuSobre();
+			break;
+		case 5:
+			cout << "\nSaindo do Bomberman..." << endl;
+			break;
+		}
+	} while (opcao != 5);
 
 	return 0;
 }
