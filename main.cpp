@@ -93,6 +93,12 @@ struct RegistroHistorico
 	int mapaId, vitorias1, vitorias2, segundos;
 };
 
+struct RankingJogador
+{
+	string nome;
+	int vitorias;
+};
+
 // ============================================================================
 // PROTOTÓTIPOS
 // ============================================================================
@@ -122,7 +128,7 @@ void liberaMapa(Mapa &m);
 // --- Historico ---
 bool salvaHistorico(const Game &g, string &erro);
 RegistroHistorico *carregaHistorico(int &total, int &invalidos, bool &arquivoExiste, string &erro);
-void exibeHistorico(const RegistroHistorico *h, int total, int mapa, int totalMapas, int invalidos);
+void exibeHistorico(const RegistroHistorico *h, int total, int mapa, const int *mapas, int totalMapas, int invalidos);
 bool interpretaRegistro(const string &linha, RegistroHistorico &registro);
 
 // --- Movimento e Colisao ---
@@ -159,6 +165,7 @@ bool selecionaMapa(int &mapaEscolhido);
 void exibeTelaFinal(const Game &g, bool partidaConcluida, bool abandonada, const string &erro);
 void menuJogar();
 void menuHistorico();
+void menuRanking();
 void menuComoJogar();
 void menuSobre();
 bool leInteiro(const string &mensagem, int &valor);
@@ -670,23 +677,24 @@ RegistroHistorico *carregaHistorico(int &total, int &invalidos, bool &arquivoExi
 	return historico;
 }
 
-// Mostra as cinco partidas mais recentes do mapa selecionado
-void exibeHistorico(const RegistroHistorico *h, int total, int mapa, int totalMapas, int invalidos)
+// Mostra o total e as dez partidas mais recentes do mapa selecionado
+void exibeHistorico(const RegistroHistorico *h, int total, int mapa, const int *mapas, int totalMapas, int invalidos)
 {
 	cout << "\n========== HISTORICO DE PARTIDAS ==========\n\n";
+	cout << "TOTAL DE PARTIDAS: " << total << "\n\n";
 	for (int i = 0; i < totalMapas; i++)
 	{
-		if (i + 1 == mapa)
+		if (mapas[i] == mapa)
 		{
 			cout << " [>" << mapa << "<] ";
 		}
 		else
 		{
-			cout << " [" << i + 1 << "] ";
+			cout << " [" << mapas[i] << "] ";
 		}
 	}
 
-	cout << "\n\n========= ULTIMAS 5 - MAPA " << mapa << " =========\n\n";
+	cout << "\n\n========= ULTIMAS 10 - MAPA " << mapa << " =========\n\n";
 	cout << left << setw(6) << "POS"
 		 << setw(12) << "JOGADOR 1"
 		 << setw(12) << "JOGADOR 2"
@@ -1299,7 +1307,8 @@ int exibeMenu()
 		cout << "║   " << VERDE << "[2]" << RESET << "  Historico" << CIANO << "                         ║\n";
 		cout << "║   " << VERDE << "[3]" << RESET << "  Como jogar" << CIANO << "                        ║\n";
 		cout << "║   " << VERDE << "[4]" << RESET << "  Sobre" << CIANO << "                             ║\n";
-		cout << "║   " << VERMELHO << "[5]" << RESET << "  Fim" << CIANO << "                               ║\n";
+		cout << "║   " << VERDE << "[5]" << RESET << "  Ranking" << CIANO << "                           ║\n";
+		cout << "║   " << VERMELHO << "[6]" << RESET << "  Fim" << CIANO << "                               ║\n";
 		cout << "║                                          ║\n";
 		cout << "╚══════════════════════════════════════════╝\n";
 		cout << RESET;
@@ -1307,9 +1316,9 @@ int exibeMenu()
 		int opcao;
 		if (!leInteiro(CINZA + "  Escolha uma opcao: " + RESET, opcao))
 		{
-			return 5;
+			return 6;
 		}
-		if (opcao >= 1 && opcao <= 5)
+		if (opcao >= 1 && opcao <= 6)
 		{
 			return opcao;
 		}
@@ -1439,6 +1448,7 @@ void menuJogar()
 			break;
 		}
 
+		// condição vitória
 		if (g.p[0].vivo && !g.p[1].vivo)
 		{
 			g.p[0].vitorias++;
@@ -1553,6 +1563,25 @@ void menuHistorico()
 		return;
 	}
 
+	if (!arquivoExiste)
+	{
+		cout << "Nenhuma partida jogada: o arquivo historico.csv ainda nao existe." << endl;
+		aguardaEnter();
+		return;
+	}
+
+	if (total == 0)
+	{
+		cout << "Nenhuma partida valida registrada." << endl;
+		if (invalidos > 0)
+		{
+			cout << invalidos << " registro(s) invalido(s) ignorado(s)." << endl;
+		}
+		delete[] historico;
+		aguardaEnter();
+		return;
+	}
+
 	int totalMapas = 0;
 	int *mapas = listaMapas(totalMapas);
 	if (totalMapas == 0)
@@ -1568,7 +1597,7 @@ void menuHistorico()
 	while (true)
 	{
 		system("cls");
-		exibeHistorico(historico, total, mapas[indiceMapa], totalMapas, invalidos);
+		exibeHistorico(historico, total, mapas[indiceMapa], mapas, totalMapas, invalidos);
 
 		int tecla = _getch();
 		if (tecla == 27)
@@ -1604,6 +1633,168 @@ void menuHistorico()
 	delete[] mapas;
 }
 
+int encontraJogadorRanking(const RankingJogador *ranking, int total, const string &nome)
+{
+	for (int i = 0; i < total; i++)
+	{
+		if (ranking[i].nome == nome)
+		{
+			return i;
+		}
+	}
+	return -1;
+}
+
+void adicionaVitoriaRanking(RankingJogador *&ranking, int &total, int &capacidade, const string &nome, int vitorias)
+{
+	if (vitorias == 0)
+	{
+		return;
+	}
+
+	int indice = encontraJogadorRanking(ranking, total, nome);
+	if (indice >= 0)
+	{
+		ranking[indice].vitorias += vitorias;
+		return;
+	}
+
+	if (total >= capacidade)
+	{
+		cresceVetor(ranking, capacidade, total);
+	}
+	ranking[total].nome = nome;
+	ranking[total].vitorias = vitorias;
+	total++;
+}
+
+void ordenaRanking(RankingJogador *ranking, int total)
+{
+	for (int i = 0; i < total - 1; i++)
+	{
+		int melhor = i;
+		for (int j = i + 1; j < total; j++)
+		{
+			if (ranking[j].vitorias > ranking[melhor].vitorias ||
+				(ranking[j].vitorias == ranking[melhor].vitorias &&
+				 ranking[j].nome < ranking[melhor].nome))
+			{
+				melhor = j;
+			}
+		}
+
+		if (melhor != i)
+		{
+			RankingJogador temporario = ranking[i];
+			ranking[i] = ranking[melhor];
+			ranking[melhor] = temporario;
+		}
+	}
+}
+
+void menuRanking()
+{
+	const string RESET = "\033[0m";
+	const string CIANO = "\033[1;36m";
+	const string AMARELO = "\033[1;33m";
+	const string VERMELHO = "\033[1;31m";
+	const string VERDE = "\033[1;32m";
+	const string CINZA = "\033[90m";
+
+	int totalHistorico = 0;
+	int invalidos = 0;
+	bool arquivoExiste = false;
+	string erro;
+	RegistroHistorico *historico = carregaHistorico(totalHistorico, invalidos, arquivoExiste, erro);
+
+	system("cls");
+	cout << CIANO << "\n╔════════════════════════════════════════════════════╗\n";
+	cout << "║                                                    ║\n";
+	cout << "║" << AMARELO << "              R A N K I N G  G E R A L             " << CIANO << " ║\n";
+	cout << "║                                                    ║\n";
+	cout << "╠════════════════════════════════════════════════════╣\n";
+
+	if (!erro.empty())
+	{
+		cout << "║ " << VERMELHO << "Nao foi possivel carregar o historico." << RESET << CIANO
+			 << "              ║\n";
+		cout << "╚════════════════════════════════════════════════════╝" << RESET << endl;
+		cout << VERMELHO << erro << RESET << endl;
+		delete[] historico;
+		aguardaEnter();
+		return;
+	}
+
+	if (!arquivoExiste)
+	{
+		cout << "║ " << CINZA << "Nenhuma partida jogada." << RESET << CIANO
+			 << "                         ║\n";
+		cout << "╚════════════════════════════════════════════════════╝" << RESET << endl;
+		aguardaEnter();
+		return;
+	}
+
+	if (totalHistorico == 0)
+	{
+		cout << "║ " << CINZA << "Nenhuma partida valida registrada." << RESET << CIANO
+			 << "               ║\n";
+		if (invalidos > 0)
+		{
+			cout << "║ " << CINZA << invalidos << " registro(s) invalido(s) ignorado(s)." << RESET << CIANO
+				 << "       ║\n";
+		}
+		cout << "╚════════════════════════════════════════════════════╝" << RESET << endl;
+		delete[] historico;
+		aguardaEnter();
+		return;
+	}
+
+	RankingJogador *ranking = nullptr;
+	int totalRanking = 0;
+	int capacidadeRanking = 0;
+
+	for (int i = 0; i < totalHistorico; i++)
+	{
+		adicionaVitoriaRanking(ranking, totalRanking, capacidadeRanking, historico[i].nome1, historico[i].vitorias1);
+		adicionaVitoriaRanking(ranking, totalRanking, capacidadeRanking, historico[i].nome2, historico[i].vitorias2);
+	}
+	ordenaRanking(ranking, totalRanking);
+
+	cout << "║ " << AMARELO << left << setw(6) << "POS" << setw(34) << "JOGADOR"
+		 << right << setw(10) << "VITORIAS" << RESET << CIANO << " ║\n";
+	cout << "╠════════════════════════════════════════════════════╣\n";
+
+	for (int i = 0; i < totalRanking; i++)
+	{
+		const string *cor = &VERDE;
+		if (i == 0)
+		{
+			cor = &AMARELO;
+		}
+		else if (i == 1)
+		{
+			cor = &CINZA;
+		}
+
+		cout << "║ " << *cor << left << setw(6) << (to_string(i + 1) + ".")
+			 << setw(34) << ranking[i].nome
+			 << right << setw(10) << ranking[i].vitorias
+			 << RESET << CIANO << " ║\n";
+	}
+
+	if (invalidos > 0)
+	{
+		cout << "╠════════════════════════════════════════════════════╣\n";
+		cout << "║ " << CINZA << invalidos << " registro(s) invalido(s) ignorado(s)." << RESET << CIANO
+			 << "       ║\n";
+	}
+	cout << "╚════════════════════════════════════════════════════╝" << RESET << endl;
+
+	delete[] ranking;
+	delete[] historico;
+	aguardaEnter();
+}
+
 void menuComoJogar()
 {
 	cout << "\nComo jogar" << endl;
@@ -1617,12 +1808,12 @@ void menuComoJogar()
 
 void menuSobre()
 {
-	cout << "\nBomberman - Duelo em tempo real" << endl;
+	cout << "\nBomberman" << endl;
 	cout << "Universidade do Vale do Itajai" << endl;
 	cout << "Curso de Ciencia da Computacao" << endl;
 	cout << "Algoritmos e Programacao II (22817)" << endl;
-	cout << "Equipe: trio responsavel pelo projeto (nomes a informar)." << endl;
-	cout << "Professor: nome a informar." << endl;
+	cout << "Equipe: Luiz Eduardo Franke e Pedro Henrique Nicolini." << endl;
+	cout << "Professor: Thiago Felsky." << endl;
 	cout << "Novembro/2026" << endl;
 	aguardaEnter();
 }
@@ -1730,10 +1921,13 @@ int main()
 			menuSobre();
 			break;
 		case 5:
+			menuRanking();
+			break;
+		case 6:
 			cout << "\nSaindo do Bomberman..." << endl;
 			break;
 		}
-	} while (opcao != 5);
+	} while (opcao != 6);
 
 	return 0;
 }
